@@ -225,6 +225,7 @@ All notable changes to this project are documented here. The format follows
 
 - Docker base image is now `python:3.15-slim` (was 3.13); the unit tests also run on Python 3.15 in CI (#270)
 ### Fixed
+- Fix all and setup dialogs (#561, PR #563): "What is sent" stays open across polls (open state kept per device, fix and step; Fix all redraws only when the run changed), Fix all says "Reading <device> again to check the result …" between the last step and the summary, and the summary lists every remaining read problem (what to do, whether another fix exists, unrelated to the fix just run, link to the device) with a correct plural; the single Fix it makes one request and does not poll
 - OpenWrt: the documented read ACL lacked `"poe": ["info"]`, so PoE of realtek-poe switches was not read on real devices (#484, PR #555); set up the login again to read it
 - Topology: one cable per jack and device (#545, PR #546): a one-port router whose WAN VLAN runs through a switch gets one link to the switch's access port, not also to the trunk and the WAN VLAN port; the port learning it untagged in its own VLAN wins, then the one with the fewest addresses
 - Topology remote sites (#541, PR #543): unmanaged remote sites behind a VPN tunnel are laid out one layer below the device that holds the tunnel, so lines from the Internet cloud to the gateways no longer cross their boxes; browser tests check that no cloud line runs through a remote box and the multi-WAN drawing (active solid, backup dashed)
