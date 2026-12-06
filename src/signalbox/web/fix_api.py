@@ -39,6 +39,7 @@ from signalbox.adapters.ssh import presented_endpoints, presented_host_keys
 from signalbox.hostkeys import (
     certificate_state,
     changed,
+    met_another_key,
     notice_certificate,
     refused,
     remember,
@@ -274,7 +275,7 @@ def router(
             if notice_host_keys(store, device_id, [result.fingerprint], seen, action):
                 runner.evaluate()
             known = await with_offered(
-                host_key_state(store.ssh_host_keys(device_id), result.fingerprint),
+                host_key_state(store.ssh_host_keys(device_id), result.fingerprint, stored=True),
                 seen,
                 endpoints,
                 request.timeout,
@@ -312,10 +313,18 @@ def router(
             return JSONResponse(stale, status_code=409)
         seen: dict[str, str] = {}
         token = presented_host_keys.set(seen)
+        answer: dict[str, Any] | JSONResponse | None = None
         try:
-            return await run_pinned(device_id, body, cls, request, seen, reread_failed, on_reading)
+            answer = await run_pinned(
+                device_id, body, cls, request, seen, reread_failed, on_reading
+            )
+            return answer
         finally:
             presented_host_keys.reset(token)
+            # the first trust (#526) whatever the outcome: a run that met the confirmed key
+            # pins it, also when it stopped at the plan check, the login or a step (#562)
+            if not met_another_key(answer):
+                remember(store, device_id, [request.trust], seen, f"fix:{body.remedy}")
 
     async def run_pinned(
         device_id: str,
@@ -356,10 +365,9 @@ def router(
             answer = changed_key(exc, device_id, seen, action)
             if answer is not None:
                 return answer
-            if not isinstance(exc, UntrustedHostKey | UntrustedCertificate):
-                remember(store, device_id, [request.trust], seen, action)
             return failure(exc, redact)
-        remember(store, device_id, [request.trust], seen, action)  # the first trust (#526)
+        # pinned before the reading (#526); run_fix also pins after a run that stopped earlier
+        remember(store, device_id, [request.trust], seen, action)
         log.info(
             "fix %s of %s (%s): %s",
             body.remedy,

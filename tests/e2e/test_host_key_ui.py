@@ -79,7 +79,7 @@ def test_known_key_needs_no_prompt_and_a_changed_key_warns(
     expect(app.get_by_test_id("setup-admin-secret")).to_be_visible()
     expect(app.get_by_test_id("setup-trust")).to_have_count(0)
     expect(app.get_by_test_id("setup-host-key-known")).to_contain_text(key)
-    expect(app.get_by_test_id("setup-host-key-known")).to_contain_text("as confirmed on")
+    expect(app.get_by_test_id("setup-host-key-known")).to_contain_text("Same SSH host key as on")
 
     # the router is reinstalled: a new host key on the same device
     with serve_ssh_in_thread(device) as (port2, key2):

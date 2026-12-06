@@ -38,6 +38,7 @@ from signalbox.adapters.ssh import presented_endpoints, presented_host_keys
 from signalbox.hostkeys import (
     certificate_state,
     changed,
+    met_another_key,
     notice_certificate,
     refused,
     remember,
@@ -262,12 +263,13 @@ def router(services: Services, device_json: Callable[[DeviceRecord], dict[str, A
         if notice_host_keys(store, device_id, [main, plan.ssh_fingerprint], seen, "setup"):
             runner.evaluate()
         keys = store.ssh_host_keys(device_id) if device_id else SshHostKeys()
+        stored = bool(device_id and store.device(device_id))
         if main is not None:
             out["host_key"] = await with_offered(
-                host_key_state(keys, main), seen, endpoints, timeout
+                host_key_state(keys, main, stored), seen, endpoints, timeout
             )
         out["ssh_host_key"] = await with_offered(
-            host_key_state(keys, plan.ssh_fingerprint), seen, endpoints, timeout
+            host_key_state(keys, plan.ssh_fingerprint, stored), seen, endpoints, timeout
         )
         return out
 
@@ -421,10 +423,16 @@ def router(services: Services, device_json: Callable[[DeviceRecord], dict[str, A
             return JSONResponse(stale, status_code=409)
         seen: dict[str, str] = {}
         token = presented_host_keys.set(seen)
+        answer: dict[str, Any] | JSONResponse | None = None
         try:
-            return await run_pinned(body, cls, form, request, seen)
+            answer = await run_pinned(body, cls, form, request, seen)
+            return answer
         finally:
             presented_host_keys.reset(token)
+            # a stored device: the first trust (#526) whatever the outcome, also after a run
+            # that stopped at the plan check, the login or a step (#562)
+            if form.device_id and store.device(form.device_id) and not met_another_key(answer):
+                remember(store, form.device_id, [request.trust, request.ssh_trust], seen, "setup")
 
     async def run_pinned(
         body: SetupBody,
@@ -491,8 +499,6 @@ def router(services: Services, device_json: Callable[[DeviceRecord], dict[str, A
             answer = changed_key(exc, form.device_id, form.name, seen)
             if answer is not None:
                 return answer
-            if form.device_id and not isinstance(exc, UntrustedHostKey | UntrustedCertificate):
-                remember(store, form.device_id, trusts, seen, "setup")
             return failure(exc, redact)
         log.info(
             "automatic %s of %s (%s): %s",

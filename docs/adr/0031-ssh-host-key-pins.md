@@ -28,7 +28,7 @@ first contact (#526).
   that key in a handshake.
 - **The pin replaces the prompt.** The plan answers how each presented SSH key compares with the
   pin (`host_key` / `ssh_host_key`: `new`, `known` or `changed`). With `known` the UI skips the
-  confirmation and the step list says "SSH host key as confirmed on <date>". The server does not
+  confirmation and the step list says "Same SSH host key as on <date>". The server does not
   trust the UI for this: the run itself still connects with the pin, so a key that changed in
   between is refused in the handshake.
 - **A changed key stops before the password.** The core checks before calling the adapter: a run
@@ -101,3 +101,16 @@ The HTTPS certificate prompt of OPNsense and MikroTik is not part of this decisi
   history; *Forget* and the next setup pin all types again. The other types live in memory
   between the plan and the run, so after a restart in between only the confirmed key is
   pinned. A read over SSH (Linux, EdgeOS) still pins one key in hex in `pinned_fingerprint`.
+
+## Addendum (2026-12-06, #562): pinned after every run that met the key
+
+- **Whatever the outcome.** A run whose handshake met the confirmed key pins it, also when the
+  run then stopped: at its own plan check (the login refused, a step the plan did not show), at
+  the login or at a step. Before, only a run that got to the adapter's apply did, so a repair
+  that kept failing before it (the reason it was run again) asked for the same key every time.
+  This holds for *Fix it*, *Fix all* and the setup of a stored device, for every integration
+  that uses SSH. A run that met another key or certificate than the confirmed one (`untrusted`,
+  `host_key_changed`, `certificate_changed`) pins nothing.
+- **The plan says why it asks.** A `new` key of a device Signalbox already keeps carries
+  `device_stored: true`; the UI then says that no key was stored for the device so far, instead
+  of the plain first-contact text. A `known` key reads "Same SSH host key as on <date>".
