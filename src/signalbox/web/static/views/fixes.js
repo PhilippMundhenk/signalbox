@@ -302,6 +302,7 @@ function confirmRun(chosen, onClosed) {
     const head = h('strong', {}, t('fixes.running'));
     place(clear(body), busy('fixes-busy', head, live));
     let view = { items: [], state: 'running' };
+    let shown = '';
     let misses = 0;
     while (polling) {
       await sleep(POLL_MS);
@@ -312,11 +313,43 @@ function confirmRun(chosen, onClosed) {
         if ((err instanceof ApiError && err.status === 404) || ++misses > 5) return fail(err);
         continue;
       }
-      place(clear(live), runList(view));
+      // redraw only when the run changed, and keep the opened "What is sent" boxes (#561)
+      const sig = JSON.stringify(view);
+      if (sig !== shown) place(clear(live), runList(view));
+      shown = sig;
       if (view.state === 'finished') break;
     }
     if (!polling) return;
     summary(view, left);
+  }
+
+  // The "What is sent" boxes the user opened: kept across polls, because the list is redrawn
+  // (#561); keyed by device, fix and step.
+  const sentOpen = new Set();
+
+  // What is still wrong on a device after the run (#561): each problem with what to do, whether
+  // another fix exists, and whether it has to do with the fix just run.
+  function remaining(i) {
+    const errors = (i.reading && i.reading.errors) || [];
+    if (!errors.length) return null;
+    return h(
+      'div',
+      { 'data-testid': 'fixes-remaining', 'data-device': i.device_id },
+      h('p', { class: 'small' }, h('strong', {}, t('fixes.summary.left', { name: i.name })), ' ', h('a', { href: `#/device/${enc(i.device_id)}`, 'data-testid': 'fixes-device-link', onclick: () => close() }, t('fixes.summary.openDevice', { name: i.name }))),
+      h(
+        'ul',
+        { class: 'small' },
+        errors.map((e) =>
+          h(
+            'li',
+            { 'data-testid': 'fixes-remaining-item', 'data-related': e.related ? 'true' : 'false', 'data-has-fix': e.remedy ? 'true' : 'false' },
+            h('span', {}, t('test.error', { capability: e.capability, message: errorMessage(e) })),
+            e.fix ? h('p', { class: 'fix', 'data-testid': 'error-fix' }, t('fix.whatToDo'), ...linked(errorFix(e))) : null,
+            h('p', { class: 'muted' }, e.related ? t('fixes.summary.related') : t('fixes.summary.unrelated'), ' ', e.related ? null : e.remedy ? t('fixes.summary.hasFix') : t('fixes.summary.noFix')),
+          ),
+        ),
+      ),
+    );
   }
 
   // one row per device with its state as the run reports it, and its steps
@@ -331,9 +364,11 @@ function confirmRun(chosen, onClosed) {
           h('span', { class: `badge step-${i.state === 'pending' ? 'waiting' : i.state}` }, t(`setup.state.${i.state === 'pending' ? 'waiting' : i.state}`)),
           ' ',
           h('strong', {}, t('fixes.dialog.item', { title: i.title, name: i.name })),
-          i.steps.length ? stepList(i.steps, 'fixes-run-steps') : null,
+          i.steps.length ? stepList(i.steps, 'fixes-run-steps', sentOpen, `${i.device_id}\u0000${i.remedy}`) : null,
+          i.state === 'running' && i.rereading ? h('p', { class: 'muted small', role: 'status', 'data-testid': 'fixes-rereading' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), ' ', h('strong', {}, t('fixes.reading', { name: i.name })), ' ', t('fixes.reading.note')) : null,
           i.problem ? h('p', { class: 'error', 'data-testid': 'fixes-run-problem' }, errorMessage(i.problem), i.problem.fix ? h('span', { class: 'fix' }, ` ${t('fix.whatToDo')}${i.problem.fix}`) : null) : null,
-          i.reading ? h('p', { class: 'muted small', 'data-testid': 'fixes-run-reading' }, t('fixes.summary.read'), ' ', statusBadge(i.reading.status), ' ', t('fixes.summary.problems', { count: fmtNumber(i.reading.problems) })) : null,
+          i.reading ? h('p', { class: 'muted small', 'data-testid': 'fixes-run-reading' }, t('fixes.summary.read'), ' ', statusBadge(i.reading.status), ' ', t('fixes.summary.problems', { count: i.reading.problems })) : null,
+          remaining(i),
         ),
       ),
     );
