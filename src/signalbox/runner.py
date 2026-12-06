@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -43,6 +45,19 @@ log = logging.getLogger(__name__)
 LinkSource = Callable[[Network], Iterable[Link]]
 
 
+async def watch_loop(period: float = 1.0, threshold: float = 0.25) -> None:
+    """Log a warning whenever the event loop was kept from running for longer than
+    ``threshold`` seconds (#564): while it is blocked, no request is answered and device reads
+    run into their timeouts, so the log should say so."""
+    loop = asyncio.get_running_loop()
+    while True:
+        start = loop.time()
+        await asyncio.sleep(period)
+        late = loop.time() - start - period
+        if late > threshold:
+            log.warning("the event loop was blocked for %.0f ms", late * 1000)
+
+
 @dataclass
 class Runner:
     store: Store
@@ -63,6 +78,16 @@ class Runner:
     last_run: datetime | None = None
     #: ``ddns.resolve`` (#450): name -> the IPv4 addresses it resolved to in the last round.
     ddns_resolved: dict[str, list[Any]] = field(default_factory=dict)
+    # The merged network and network() are computed once per change, not per request (#564):
+    # (key, valid until, result); the key holds the store's revision.
+    _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _merged_cache: tuple[Any, datetime | None, Network] | None = field(default=None, repr=False)
+    _network_cache: tuple[Network, Any, Network] | None = field(default=None, repr=False)
+    # one read of a device at a time (#564), per event loop: a box that answers one request at
+    # a time (TR-064) is not asked twice at once by the round and a "Test connection"
+    _device_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+        field(default_factory=weakref.WeakKeyDictionary, repr=False)
+    )
 
     # one device -------------------------------------------------------------------------
 
@@ -81,28 +106,44 @@ class Runner:
         return Snapshot(device=device, observed_at=now, status=status, errors=[error])
 
     async def observe_device(self, rec: DeviceRecord) -> Snapshot:
-        """Read one device and store the snapshot. Never raises for device or setup problems."""
+        """Read one device and store the snapshot. Never raises for device or setup problems.
+
+        The database work runs in a worker thread (#564): the store's lock may be held by a web
+        request, and the event loop must keep serving the other reads meanwhile."""
         cls = self.adapters.get(rec.adapter)
+        presented: str | None = None
+        read = False
         if cls is None:
             snap = self._failed(
                 rec, DeviceStatus.UNREACHABLE, f"adapter {rec.adapter!r} is not installed"
             )
         else:
             try:
-                cfg = self.store.adapter_config(rec.id, cls.manifest.config)
+                cfg = await asyncio.to_thread(
+                    self.store.adapter_config, rec.id, cls.manifest.config
+                )
             except (StoreError, SecretError, ValueError) as exc:
                 snap = self._failed(rec, DeviceStatus.AUTH_FAILED, f"settings unusable: {exc}")
             else:
                 snap, presented = await self.read_device(rec, cfg)
-                if presented != rec.pending_fingerprint:
-                    self.store.set_pending_fingerprint(rec.id, presented)
-                if snap.status is DeviceStatus.UNTRUSTED and presented:
-                    self._note_read_host_key(rec, presented)
+                read = True
+        snap = await asyncio.to_thread(self._store_observed, rec, snap, presented, read)
+        log.info("%s: %s", rec.id, snap.status.value)
+        return snap
+
+    def _store_observed(
+        self, rec: DeviceRecord, snap: Snapshot, presented: str | None, read: bool
+    ) -> Snapshot:
+        """Complete a read snapshot from the inventory and store it (in a worker thread)."""
+        if read:
+            if presented != rec.pending_fingerprint:
+                self.store.set_pending_fingerprint(rec.id, presented)
+            if snap.status is DeviceStatus.UNTRUSTED and presented:
+                self._note_read_host_key(rec, presented)
         snap = self._with_certificate_history(rec, snap)
         snap = self._with_write_login(rec, snap)
         snap = self._with_signalbox_backup(rec, snap)
         self.store.save_snapshot(snap)
-        log.info("%s: %s", rec.id, snap.status.value)
         return snap
 
     def _note_read_host_key(self, rec: DeviceRecord, presented: str) -> None:
@@ -187,16 +228,22 @@ class Runner:
             extra=self.context_extra.get(rec.id, {}),
         )
         adapter = self.adapters[rec.adapter](ctx)
-        try:
-            snap = await adapter.observe()
-        except Exception as exc:  # a broken adapter must be visible, not fatal
-            log.exception("adapter %s failed on %s", rec.adapter, rec.id)
-            snap = self._failed(
-                rec, DeviceStatus.UNREACHABLE, f"adapter error: {type(exc).__name__}: {exc}"
-            )
-        finally:
-            await adapter.close()
+        async with self._device_lock(rec.id):
+            try:
+                snap = await adapter.observe()
+            except Exception as exc:  # a broken adapter must be visible, not fatal
+                log.exception("adapter %s failed on %s", rec.adapter, rec.id)
+                snap = self._failed(
+                    rec, DeviceStatus.UNREACHABLE, f"adapter error: {type(exc).__name__}: {exc}"
+                )
+            finally:
+                await adapter.close()
         return snap, adapter.presented_fingerprint
+
+    def _device_lock(self, device_id: str) -> asyncio.Lock:
+        """The lock that lets one read of ``device_id`` run at a time on this event loop."""
+        locks = self._device_locks.setdefault(asyncio.get_running_loop(), {})
+        return locks.setdefault(device_id, asyncio.Lock())
 
     # everything -------------------------------------------------------------------------
 
@@ -206,7 +253,28 @@ class Runner:
         ``traces.enabled`` is on the path traces (#253), and the DHCP servers and routers seen
         answering (#184; the probe's answers only while ``probes.enabled`` is on)."""
         state = self._declared()
-        net = apply_declared(self._merged(), state)
+        merged = self._merged()
+        resolved = (
+            frozenset((k, tuple(v)) for k, v in self.ddns_resolved.items())
+            if self.config.ddns.resolve
+            else None
+        )
+        key = (
+            self.store.revision,
+            state,
+            resolved,
+            self.config.traces.enabled,
+            self.config.probes.enabled,
+        )
+        cached = self._network_cache
+        if cached is not None and cached[0] is merged and cached[1] == key:
+            return cached[2]
+        net = self._network(merged, state)
+        self._network_cache = (merged, key, net)
+        return net
+
+    def _network(self, merged: Network, state: DesiredState | None) -> Network:
+        net = apply_declared(merged, state)
         net = apply_annotations(net, state, self.store.annotations(), self.store.acknowledgements())
         if self.config.ddns.resolve:  # names resolved in the last round (#450): only while on
             net = apply_resolved(net, self.ddns_resolved)
@@ -247,13 +315,29 @@ class Runner:
             return None  # reported by active_rules() as desired.invalid
 
     def _merged(self) -> Network:
+        """The merged network with derived links, computed once per change of the store (#564)
+        and while no held MAC sighting ages out; callers must not change it (models are frozen).
+        """
+        key = (self.store.revision, tuple(self.link_sources))
+        with self._cache_lock:  # requests that arrive together wait for one computation
+            cached = self._merged_cache
+            now = datetime.now(UTC)
+            if cached is not None and cached[0] == key and (cached[1] is None or now <= cached[1]):
+                return cached[2]
+            net, held = self._merge_now(now)
+            # the earliest held sighting drops out MAC_HOLD after it was last seen
+            until = min(h.last_seen for h in held) + MAC_HOLD if held else None
+            self._merged_cache = (key, until, net)
+            return net
+
+    def _merge_now(self, now: datetime) -> tuple[Network, list[Any]]:
         enabled = {d.id for d in self.store.devices() if d.enabled}
         snaps = [s for s in self.store.snapshots() if s.device.id in enabled]
         manual = self.store.links()
         declared = {d.id: d.hosted_on for d in self.store.devices() if d.hosted_on}
         net = merge(self.store.sites(), snaps, manual, declared)
         # earlier rounds' sightings keep links from flipping as ARP entries age out (#378)
-        held = self.store.held_sightings(datetime.now(UTC) - MAC_HOLD)
+        held = self.store.held_sightings(now - MAC_HOLD)
         seen = net.model_copy(update={"held_sightings": held}) if held else net
         derived: dict[str, Link] = {}
         manual_pairs = {frozenset((link.a, link.b)) for link in manual}
@@ -262,8 +346,8 @@ class Runner:
                 if frozenset((link.a, link.b)) not in manual_pairs:
                     derived.setdefault(link.id, link)
         if not derived:
-            return net
-        return merge(self.store.sites(), snaps, [*manual, *derived.values()], declared)
+            return net, held
+        return merge(self.store.sites(), snaps, [*manual, *derived.values()], declared), held
 
     def active_rules(self) -> list[Rule]:
         """Built-in and plugin rules, plus drift rules when a desired state is declared."""
@@ -324,11 +408,12 @@ class Runner:
         await asyncio.gather(*(one(r) for r in self.store.devices() if r.enabled))
         self.last_run = datetime.now(UTC)
         if self.config.ddns.resolve:
-            names = hostnames(self._merged())
+            names = hostnames(await asyncio.to_thread(self._merged))
             self.ddns_resolved = await resolve_names(names, self.config.ddns.timeout_seconds)
         else:
             self.ddns_resolved = {}
-        net, findings = self.evaluate(record=True)
+        # merging and the checks take a while on a large network: not on the event loop (#564)
+        net, findings = await asyncio.to_thread(self.evaluate, True)
         for listener in self.round_listeners:
             try:
                 listener(net, findings)

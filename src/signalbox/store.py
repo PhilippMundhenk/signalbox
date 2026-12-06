@@ -354,6 +354,9 @@ class Store:
         self.path = path
         self.vault = vault
         self._lock = threading.RLock()
+        #: Counts the committed writes that can change what the runner merges (#564): its
+        #: cached network is valid while this stays the same.
+        self.revision = 0
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -378,7 +381,9 @@ class Store:
         return rows[0] if rows else None
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
+    def _tx(self, touch: bool = True) -> Iterator[sqlite3.Connection]:
+        """A write transaction. ``touch``: it may change the merged network (every write but
+        the findings, which are derived from it), so the revision moves on."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -387,6 +392,8 @@ class Store:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+            if touch:
+                self.revision += 1
 
     def _migrate(self) -> None:
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
@@ -899,12 +906,13 @@ class Store:
     # snapshots --------------------------------------------------------------------------
 
     def save_snapshot(self, snapshot: Snapshot) -> None:
+        data = snapshot.model_dump_json()  # outside the lock: large snapshots take a while
         with self._tx() as db:
             db.execute(
                 "INSERT INTO snapshots (device_id, observed_at, data) VALUES (?, ?, ?) "
                 "ON CONFLICT(device_id) DO UPDATE SET observed_at = excluded.observed_at, "
                 "data = excluded.data",
-                (snapshot.device.id, snapshot.observed_at.isoformat(), snapshot.model_dump_json()),
+                (snapshot.device.id, snapshot.observed_at.isoformat(), data),
             )
 
     def restamp_snapshot(self, record: DeviceRecord) -> bool:
@@ -940,10 +948,17 @@ class Store:
         return True
 
     def snapshot(self, device_id: str) -> Snapshot | None:
-        row = self._db.execute(
-            "SELECT data FROM snapshots WHERE device_id = ?", (device_id,)
-        ).fetchone()
+        row = self._one("SELECT data FROM snapshots WHERE device_id = ?", (device_id,))
         return Snapshot.model_validate_json(row["data"]) if row else None
+
+    def snapshot_statuses(self) -> dict[str, str]:
+        """The status of every stored snapshot by device id, without parsing the snapshots
+        (#564): the device list asks for it once per device."""
+        rows = self._all(
+            "SELECT s.device_id, json_extract(s.data, '$.status') AS status FROM snapshots s "
+            "JOIN devices d ON d.id = s.device_id ORDER BY s.device_id"
+        )
+        return {str(r["device_id"]): str(r["status"]) for r in rows}
 
     def snapshots(self) -> list[Snapshot]:
         rows = self._all(
@@ -958,7 +973,7 @@ class Store:
         """Store the current findings; findings no longer present are marked resolved."""
         current = {f.id: f for f in findings}
         stamp = now.isoformat()
-        with self._tx() as db:
+        with self._tx(touch=False) as db:
             for f in current.values():
                 db.execute(
                     "INSERT INTO findings (id, first_seen, last_seen, resolved_at, data) "
@@ -1198,7 +1213,7 @@ class Store:
         ]
 
     def prune_resolved(self, before: datetime) -> int:
-        with self._tx() as db:
+        with self._tx(touch=False) as db:
             cur = db.execute(
                 "DELETE FROM findings WHERE resolved_at IS NOT NULL AND resolved_at < ?",
                 (before.isoformat(),),
