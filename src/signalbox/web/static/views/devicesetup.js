@@ -8,7 +8,7 @@ import { apiFix, apiMessage, stepMessage, stepTitle } from '../texts.js';
 import { clear, groupHex, h, place } from '../util.js';
 import { busy, checkField, clearNotice, confirmDialog, field, notice, run, setNotice, slot, toast } from '../ui.js';
 import { adminStep, previewList, previewSteps } from './adminstep.js';
-import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, offeredKeys } from './hostkey.js';
+import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, notStored, offeredKeys } from './hostkey.js';
 
 const STATE_KEY = { todo: 'setup.state.todo', unchanged: 'setup.state.unchanged', done: 'setup.state.done', failed: 'setup.state.failed', skipped: 'setup.state.skipped', running: 'setup.state.running', waiting: 'setup.state.waiting' };
 const stateText = (state) => (STATE_KEY[state] ? t(STATE_KEY[state]) : state);
@@ -202,11 +202,13 @@ export function autoSetup(a, collect, onDone, own = null) {
                 h('p', { class: 'fingerprint mono', 'data-testid': 'setup-fingerprint' }, fingerprintText(plan)),
                 plan.compare ? h('p', { class: 'muted small' }, plan.compare) : null,
                 offeredKeys(plan.host_key, 'setup-offered'),
+                notStored(plan.host_key, 'setup-not-stored'),
               ],
           askSsh && !mainKnown ? h('h3', {}, t('setup.andSshKey')) : null,
           askSsh ? h('p', { class: 'fingerprint mono', 'data-testid': 'setup-ssh-fingerprint' }, plan.ssh_fingerprint) : null,
           askSsh && plan.ssh_compare ? h('p', { class: 'muted small' }, plan.ssh_compare) : null,
           askSsh ? offeredKeys(plan.ssh_host_key, 'setup-ssh-offered') : null,
+          askSsh ? notStored(plan.ssh_host_key, 'setup-ssh-not-stored') : null,
           sshKnown ? hostKeyKnown(plan.ssh_host_key, 'setup-host-key-known') : null,
           trust,
         ),

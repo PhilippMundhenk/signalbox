@@ -11,7 +11,7 @@ import { clear, h, place, sleep } from '../util.js';
 import { busy, checkField, clearNotice, empty, field, modal, notice, pageHead, run, select, setNotice, slot, statusBadge, toast } from '../ui.js';
 import { adminStep, previewList } from './adminstep.js';
 import { fingerprintText, stepList } from './devicesetup.js';
-import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, offeredKeys } from './hostkey.js';
+import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, notStored, offeredKeys } from './hostkey.js';
 import { linked } from './devicetest.js';
 
 const POLL_MS = 400;
@@ -224,6 +224,7 @@ function confirmRun(chosen, onClosed) {
                   h('p', { class: 'fingerprint mono', 'data-testid': 'fixes-fingerprint' }, fingerprintText(f.plan)),
                   f.plan.compare ? h('p', { class: 'muted small' }, f.plan.compare) : null,
                   offeredKeys(f.plan.host_key, 'fixes-offered'),
+                  notStored(f.plan.host_key, 'fixes-not-stored'),
                 ],
           ),
         ),

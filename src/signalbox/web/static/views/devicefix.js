@@ -10,7 +10,7 @@ import { clear, h, place } from '../util.js';
 import { clearNotice, confirmDialog, field, notice, run, setNotice, slot, toast } from '../ui.js';
 import { fingerprintText, stepList } from './devicesetup.js';
 import { adminStep, previewList } from './adminstep.js';
-import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, offeredKeys } from './hostkey.js';
+import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, notStored, offeredKeys } from './hostkey.js';
 import { testResult } from './devicetest.js';
 
 // The remedy of an error or finding, when the integration offers it (setup.fixes on).
@@ -81,6 +81,7 @@ export function fixPanel(device, adapter, remedy, onDone) {
           h('p', { class: 'fingerprint mono', 'data-testid': 'fix-fingerprint' }, fingerprintText(plan)),
           plan.compare ? h('p', { class: 'muted small' }, plan.compare) : null,
           offeredKeys(plan.host_key, 'fix-offered'),
+          notStored(plan.host_key, 'fix-not-stored'),
           trust,
         ),
       );

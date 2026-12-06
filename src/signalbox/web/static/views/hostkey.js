@@ -26,6 +26,13 @@ export function hostKeyKnown(hk, testid) {
   return h('p', { class: 'fingerprint mono small', 'data-testid': testid, 'data-kind': hk.kind || 'ssh' }, text);
 }
 
+// A new SSH host key of a device Signalbox already keeps (#562): no key was stored for it
+// before, so the plan cannot say whether it is the one of earlier connections.
+export function notStored(hk, testid) {
+  if (!hk || isCert(hk) || hk.state !== 'new' || !hk.device_stored) return null;
+  return h('p', { class: 'muted small', 'data-testid': testid }, t('hostkey.notStored'));
+}
+
 // The other SSH host key types a device offers (#535), listed with a new key to confirm: they
 // are pinned with it, so a device that later uses another of them is not taken as changed.
 export function offeredKeys(hk, testid) {

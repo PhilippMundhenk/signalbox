@@ -17,6 +17,7 @@ certificate by its full fingerprint (``POST /devices/{id}/trust``) ends the chan
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Iterable, Mapping
@@ -53,18 +54,23 @@ def _day(pin: SshHostKeyPin) -> str:
     return pin.confirmed_at.strftime("%Y-%m-%d")
 
 
-def state(keys: SshHostKeys, presented: str | None) -> dict[str, Any] | None:
+def state(keys: SshHostKeys, presented: str | None, stored: bool = False) -> dict[str, Any] | None:
     """How a presented SSH host key compares with the pin, for the UI; None: not an SSH key.
 
-    ``new``: nothing confirmed yet (compare and confirm); ``known``: a pinned key (the
-    confirmed one or another type confirmed with it), with when and by what it was confirmed;
-    ``changed``: another key, with the confirmed one.
+    ``new``: nothing confirmed yet (compare and confirm), with ``device_stored: true`` for a
+    device Signalbox already keeps (#562: no key was stored for it before, so the plan cannot
+    say whether it is the same as on earlier runs); ``known``: a pinned key (the confirmed one
+    or another type confirmed with it), with when and by what it was confirmed; ``changed``:
+    another key, with the confirmed one.
     """
     if not is_ssh(presented):
         return None
     pin = keys.pin
     if pin is None:
-        return {"kind": "ssh", "state": "new", "fingerprint": presented}
+        out_new: dict[str, Any] = {"kind": "ssh", "state": "new", "fingerprint": presented}
+        if stored:
+            out_new["device_stored"] = True
+        return out_new
     known = keys.match(presented)
     shown = known or pin
     out = {
@@ -313,6 +319,24 @@ def remember(
         offered = next((v for k, (_, v) in _OFFERED.items() if same_fingerprint(k, trust)), None)
         if offered:
             store.pin_offered_ssh_host_keys(device_id, offered, action)
+
+
+#: The answers of a run that met another identity than the confirmed one: nothing is pinned
+#: after them, even if the confirmed key was seen in the same run (#562).
+_ANOTHER_KEY = frozenset({"untrusted", "untrusted_ssh", "host_key_changed", "certificate_changed"})
+
+
+def met_another_key(answer: object) -> bool:
+    """Whether a run's answer (a 409 refusal body, as JSONResponse) says that the device
+    presented another SSH host key or certificate than the one confirmed."""
+    body = getattr(answer, "body", None)
+    if getattr(answer, "status_code", None) != 409 or not isinstance(body, bytes | bytearray):
+        return False
+    try:
+        data = json.loads(bytes(body))
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("error") in _ANOTHER_KEY
 
 
 def _seen(seen: Mapping[str, str], fingerprint: str | None) -> bool:
