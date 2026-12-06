@@ -42,6 +42,7 @@ from signalbox.neighbours import radio_neighbours, scan_rows
 from signalbox.notifications import Notifier
 from signalbox.power import powered_by
 from signalbox.prober import Prober
+from signalbox.runner import watch_loop
 from signalbox.secrets import SecretError
 from signalbox.service import Services
 from signalbox.sightings import History
@@ -286,6 +287,7 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
         task = asyncio.create_task(runner.run_forever()) if run_background else None
         schedule = asyncio.create_task(tracer.run_forever()) if run_background else None
         probing = asyncio.create_task(prober.run_forever()) if run_background else None
+        watch = asyncio.create_task(watch_loop()) if run_background else None  # #564
         try:
             yield
         finally:
@@ -293,7 +295,7 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
             await discovery.stop()
             await tracer.stop()
             await prober.stop()
-            for background in (schedule, probing):
+            for background in (schedule, probing, watch):
                 if background is not None:
                     background.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -474,9 +476,12 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
     # devices ----------------------------------------------------------------------------
 
     def device_json(
-        rec: DeviceRecord, past: History | None = None, net: Network | None = None
+        rec: DeviceRecord,
+        past: History | None = None,
+        net: Network | None = None,
+        statuses: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        net_status = runner_status().get(rec.id)
+        net_status = (runner_status() if statuses is None else statuses).get(rec.id)
         seen = (past or runner.history()).devices.get(rec.id)
         net = net or runner.network()
         dev = net.device(rec.id)
@@ -501,14 +506,15 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
         }
 
     def runner_status() -> dict[str, str]:
-        return {s.device.id: s.status.value for s in store.snapshots()}
+        return store.snapshot_statuses()  # without parsing every snapshot (#564)
 
     @api.get("/devices")
     def devices() -> list[dict[str, Any]]:
         """List devices with their last status and when they were first seen and last read."""
         past = runner.history()
         net = runner.network()
-        return [device_json(d, past, net) for d in store.devices()]
+        statuses = runner_status()
+        return [device_json(d, past, net, statuses) for d in store.devices()]
 
     def save_device(device_id: str, body: DeviceBody) -> DeviceRecord | JSONResponse:
         cls = services.adapters.get(body.adapter)
@@ -569,11 +575,13 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
         if body.role not in cls.manifest.roles:
             roles = ", ".join(sorted(r.value for r in cls.manifest.roles))
             return error(422, "invalid", f"{cls.manifest.name} devices can be: {roles}")
-        old = store.device(body.device_id) if body.device_id else None
+        # the database in a worker thread (#564): its lock may be held by a long write
+        old = await asyncio.to_thread(store.device, body.device_id) if body.device_id else None
         if body.device_id and old is None:
             return error(404, "not_found", "No such device.")
         try:
-            cfg = store.form_config(
+            cfg = await asyncio.to_thread(
+                store.form_config,
                 old.id if old else None,
                 body.config,
                 cls.manifest.config,
@@ -581,8 +589,9 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
             )
         except SecretError as exc:  # pragma: no cover - a damaged vault
             return error(422, "invalid", str(exc))
+        taken = [] if old else [d.id for d in await asyncio.to_thread(store.devices)]
         rec = DeviceRecord(
-            id=old.id if old else slug(body.name, [d.id for d in store.devices()]),
+            id=old.id if old else slug(body.name, taken),
             site_id=body.site_id,
             name=body.name,
             role=body.role,
@@ -621,14 +630,14 @@ def create_app(services: Services, run_background: bool = True) -> FastAPI:
     @api.post("/devices/{device_id}/test", response_model=None)
     async def test_device(device_id: str) -> dict[str, Any] | JSONResponse:
         """Read the device now and report status, errors and what was found."""
-        rec = store.device(device_id)
+        rec = await asyncio.to_thread(store.device, device_id)
         if rec is None:
             return error(404, "not_found", "No such device.")
         try:
             snap = await runner.observe_device(rec)
         except SecretError as exc:  # pragma: no cover - observe_device reports it
             return error(422, "invalid", str(exc))
-        after = store.device(device_id)
+        after = await asyncio.to_thread(store.device, device_id)
         return test_json(snap, after.pending_fingerprint if after else None)
 
     @api.post("/devices/{device_id}/trust")

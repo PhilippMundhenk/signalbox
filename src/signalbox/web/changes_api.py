@@ -108,7 +108,7 @@ def router(services: Services, deployer: Deployer) -> APIRouter:
     async def create_change(body: ReasonBody) -> dict[str, Any] | JSONResponse:
         """Plan the desired state and record it as a change waiting for approval."""
         try:
-            state = desired.load(services.data_dir)
+            state = await asyncio.to_thread(desired.load, services.data_dir)
         except desired.DesiredError as exc:
             return err(422, str(exc))
         if state is None:
@@ -118,16 +118,20 @@ def router(services: Services, deployer: Deployer) -> APIRouter:
                 "no_desired_state",
                 "api.noDesired",
             )
-        try:
-            p = changes.plan(
+
+        def planned() -> tuple[changes.Plan, str | None]:  # off the event loop (#564)
+            return changes.plan(
                 state,
                 runner.network(),
                 runner.active_rules(),
                 services.config.rules,
                 secret=store.get_secret,
                 signalbox_address=services.config.deploy.signalbox_address,
-            )
-            rec = await deployer.prepare(p, body.reason, AUTHOR, desired_commit=_commit(services))
+            ), _commit(services)
+
+        try:
+            p, commit = await asyncio.to_thread(planned)
+            rec = await deployer.prepare(p, body.reason, AUTHOR, desired_commit=commit)
         except (changes.PlanError, DeployError) as exc:
             return failed(422, exc)
         return record_json(rec, services)
