@@ -101,6 +101,9 @@ class FixRunItem:
     problem: dict[str, Any] | None = None
     #: The device read again afterwards: its status and how many read problems are left.
     reading: dict[str, Any] | None = None
+    #: True while the device is read again after its steps (#561): the steps are over, the
+    #: result is not known yet.
+    rereading: bool = False
 
     def view(self) -> dict[str, Any]:
         return {
@@ -113,6 +116,7 @@ class FixRunItem:
             "current": self.current,
             "problem": self.problem,
             "reading": self.reading,
+            "rereading": self.rereading,
         }
 
 
@@ -286,7 +290,11 @@ def router(
         return await run_fix(device_id, body)
 
     async def run_fix(
-        device_id: str, body: FixBody, *, reread_failed: bool = False
+        device_id: str,
+        body: FixBody,
+        *,
+        reread_failed: bool = False,
+        on_reading: Callable[[bool], None] | None = None,
     ) -> dict[str, Any] | JSONResponse:
         ready = prepare(device_id, body)
         if isinstance(ready, JSONResponse):
@@ -305,7 +313,7 @@ def router(
         seen: dict[str, str] = {}
         token = presented_host_keys.set(seen)
         try:
-            return await run_pinned(device_id, body, cls, request, seen, reread_failed)
+            return await run_pinned(device_id, body, cls, request, seen, reread_failed, on_reading)
         finally:
             presented_host_keys.reset(token)
 
@@ -316,6 +324,7 @@ def router(
         request: RemedyRequest,
         seen: dict[str, str],
         reread_failed: bool,
+        on_reading: Callable[[bool], None] | None = None,
     ) -> dict[str, Any] | JSONResponse:
         action = f"fix:{body.remedy}"
         redact = redactor(request)
@@ -363,7 +372,13 @@ def router(
         rec = store.device(device_id)
         touched = any(s.state is StepState.DONE for s in result.steps)
         if rec is not None and (result.ok or (reread_failed and touched)):
-            snap = await runner.observe_device(rec)
+            if on_reading is not None:
+                on_reading(True)
+            try:
+                snap = await runner.observe_device(rec)
+            finally:
+                if on_reading is not None:
+                    on_reading(False)
             after = store.device(device_id)
             reading = test_json(snap, after.pending_fingerprint if after else None)
             runner.trigger()
@@ -482,9 +497,25 @@ def router(
             }
         reading = answer["reading"]
         if reading is not None:
+            left = [e for e in reading.get("errors", []) if not e.get("optional")]
             item.reading = {
                 "status": reading.get("status"),
-                "problems": sum(1 for e in reading.get("errors", []) if not e.get("optional")),
+                "problems": len(left),
+                # what is left, so the summary can name it (#561); ``related``: the problem
+                # this very fix is for (the same remedy), the others are a different matter
+                "errors": [
+                    {
+                        "capability": e.get("capability"),
+                        "message": e.get("message"),
+                        "message_id": e.get("message_id"),
+                        "fix": e.get("fix"),
+                        "fix_id": e.get("fix_id"),
+                        "params": e.get("params"),
+                        "remedy": e.get("remedy"),
+                        "related": bool(e.get("remedy")) and e.get("remedy") == item.remedy,
+                    }
+                    for e in left
+                ],
             }
 
     @api.post("/fixes/jobs", status_code=202, response_model=None)
@@ -544,9 +575,17 @@ def router(
                     if not starting and item.current == step.id:
                         item.current = None
 
+                def rereading(on: bool, item: FixRunItem = item) -> None:
+                    item.rereading = on
+
                 progress_sink.set(report)
                 try:
-                    answer = await run_fix(entry.device_id, entry.body, reread_failed=True)
+                    answer = await run_fix(
+                        entry.device_id,
+                        entry.body,
+                        reread_failed=True,
+                        on_reading=rereading,
+                    )
                 except Exception as exc:  # the text may hold a secret: only the type is kept
                     log.warning("fix run item failed: %s", type(exc).__name__)
                     item.state = "failed"

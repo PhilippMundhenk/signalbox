@@ -13,7 +13,20 @@ import { hostKeyChanged, hostKeyKnown, isChanged, isKnown, offeredKeys } from '.
 const STATE_KEY = { todo: 'setup.state.todo', unchanged: 'setup.state.unchanged', done: 'setup.state.done', failed: 'setup.state.failed', skipped: 'setup.state.skipped', running: 'setup.state.running', waiting: 'setup.state.waiting' };
 const stateText = (state) => (STATE_KEY[state] ? t(STATE_KEY[state]) : state);
 
-export function stepList(steps, testid) {
+// The "What is sent" box of a step (#561). Polling dialogs rebuild their lists on every poll;
+// `open` (a Set the dialog keeps) remembers which boxes the user opened, by `key`, so a rebuilt
+// box comes back in the same state.
+export function sentDetails(detail, open, key) {
+  const box = h('details', { 'data-testid': 'step-sent' }, h('summary', { class: 'small' }, t('setup.whatIsSent')), h('pre', { class: 'commands' }, detail));
+  if (open.has(key)) box.open = true;
+  box.addEventListener('toggle', () => {
+    if (box.open) open.add(key);
+    else open.delete(key);
+  });
+  return box;
+}
+
+export function stepList(steps, testid, open = new Set(), scope = '') {
   return h(
     'ol',
     { class: 'setup-steps', 'data-testid': testid },
@@ -25,7 +38,7 @@ export function stepList(steps, testid) {
         ' ',
         h('strong', {}, stepTitle(s)),
         s.message ? h('p', { class: s.state === 'failed' ? 'error' : 'muted small' }, stepMessage(s)) : null,
-        s.detail ? h('details', {}, h('summary', { class: 'small' }, t('setup.whatIsSent')), h('pre', { class: 'commands' }, s.detail)) : null,
+        s.detail ? sentDetails(s.detail, open, `${scope}\u0000${s.id}`) : null,
       ),
     ),
   );
@@ -33,7 +46,7 @@ export function stepList(steps, testid) {
 
 // The steps of a run on screen (#316): every planned step, each as the job reports it; the one
 // running right now is marked, the ones not reached yet wait. Text nodes only.
-function progressList(planned, view) {
+function progressList(planned, view, open) {
   const seen = new Map((view.steps || []).map((s) => [s.id, s]));
   const rows = planned.map((p) => seen.get(p.id) || p);
   for (const s of view.steps || []) if (!planned.some((p) => p.id === s.id)) rows.push(s);
@@ -49,6 +62,7 @@ function progressList(planned, view) {
         ' ',
         h('strong', {}, stepTitle(s)),
         s.message ? h('p', { class: s.state === 'failed' ? 'error' : 'muted small' }, stepMessage(s)) : null,
+        s.detail ? sentDetails(s.detail, open, `setup\u0000${s.id}`) : null,
       );
     }),
   );
@@ -251,7 +265,8 @@ export function autoSetup(a, collect, onDone, own = null) {
     // a clear progress state: spinner, what is going on, and the step that is running
     const head = h('strong', {}, removing ? t('setup.removing') : t('setup.settingUp'));
     const list = h('div', {});
-    const showProgress = (view) => place(clear(list), progressList(previewed, view));
+    const sentOpen = new Set(); // the "What is sent" boxes the user opened, kept across polls (#561)
+    const showProgress = (view) => place(clear(list), progressList(previewed, view, sentOpen));
     place(clear(out), busy('setup-progress', head, h('p', { class: 'muted small' }, t('setup.progress.wait')), list));
     showProgress({ steps: [], current: null });
     const current = step;
